@@ -58,6 +58,13 @@ jobs:
           REASON=$(printf '%s' "$FORCE_LINE" | sed -E 's/^[[:space:]]*--force[[:space:]:]*//')
           REASON="${REASON:-причина не указана}"
           ALLOWED="${DEPLOYERS:-$OWNER}"
+          # Маркер из сообщения коммита не считается: GitHub сам подставляет
+          # текст коммита в заголовок PR, и --force попал бы туда без ручного
+          # решения (например, его написал ИИ-агент). Ставится только руками.
+          if [ -n "$FORCE_LINE" ] && git log --format='%B' "$HEAD_SHA" ^origin/main | grep -qE '(^|[[:space:]])--force([[:space:]:]|$)'; then
+            echo "::error::--force есть в сообщении коммита - такой маркер не засчитывается. Уберите его из коммита (git commit --amend) и поставьте вручную в заголовке или описании PR."
+            exit 1
+          fi
           if [ -n "$FORCE_LINE" ]; then
             case ",${ALLOWED// /}," in
               *",$SENDER,"*)
