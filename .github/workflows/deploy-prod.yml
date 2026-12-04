@@ -2,9 +2,14 @@ name: Deploy prod
 
 # Прод выкатывается АВТОМАТИЧЕСКИ при мёрдже PR в main - как в других
 # проектах. Что можно влить, решают проверки PR (prod-pr-guard.yml: сначала
-# dev, срочно - слово hotfix в конце заголовка) и правило main-prod.
-# Кнопка Run workflow остаётся для повторной выкатки main: нажать могут только
-# люди из переменной PROD_DEPLOYERS (логины через запятую; пусто - владелец).
+# dev, срочно - слово hotfix в конце заголовка).
+# Бесплатный тариф GitHub не блокирует кнопку Merge в приватном репозитории,
+# поэтому защита стоит здесь: PR влили при красной (или незаконченной)
+# проверке prod-from-dev - прод НЕ обновляется, деплой красный, в PR уходит
+# комментарий «Прод не обновлён».
+# Кнопка Run workflow - ручная выкатка main в обход проверки: нажать могут
+# только люди из переменной PROD_DEPLOYERS (логины через запятую; пусто -
+# владелец репозитория).
 # После успеха тег prod-deployed переезжает на выкаченный коммит.
 
 on:
@@ -19,6 +24,8 @@ concurrency:
 
 permissions:
   contents: write # двигать тег prod-deployed
+  checks: read # результат проверки prod-from-dev у влитого PR
+  pull-requests: write # комментарий «Прод не обновлён»
 
 jobs:
   deploy:
@@ -40,6 +47,31 @@ jobs:
             *",$ACTOR,"*) echo "$ACTOR может выкатывать прод." ;;
             *) echo "::error::$ACTOR не может выкатывать прод кнопкой. Разрешено: $ALLOWED (переменная PROD_DEPLOYERS)"; exit 1 ;;
           esac
+
+      - name: Gate - PR check must be green
+        # Только для мёрджа PR. Смотрим последний запуск prod-from-dev на
+        # последнем коммите PR: success - выкатываем, иначе прод не трогаем.
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          MERGED_BY: ${{ github.event.pull_request.merged_by.login }}
+        run: |
+          RESULT=$(gh api "repos/$REPO/commits/$HEAD_SHA/check-runs?check_name=prod-from-dev" \
+            --jq '.check_runs | sort_by(.started_at) | last | .conclusion // "не закончилась"' 2>/dev/null || echo "не найдена")
+          RESULT="${RESULT:-не найдена}"
+          echo "prod-from-dev: $RESULT"
+          if [ "$RESULT" = "success" ]; then
+            exit 0
+          fi
+          MSG="⛔ Прод НЕ обновлён: PR #$PR_NUMBER влил $MERGED_BY при проверке prod-from-dev «$RESULT». Код уже в main - откатите коммит или пропустите через dev. Выкатить вручную может владелец: Actions → Deploy prod → Run workflow."
+          echo "::error::$MSG"
+          echo "### $MSG" >> "$GITHUB_STEP_SUMMARY"
+          gh pr comment "$PR_NUMBER" --repo "$REPO" --body "$MSG" || true
+          # В боевом воркфлоу здесь ещё отправка в Telegram
+          exit 1
 
       - uses: actions/checkout@v5
         with:

@@ -61,7 +61,8 @@ jobs:
           # Маркер - слово hotfix (любой регистр) в КОНЦЕ заголовка PR.
           # В начале или в середине - обычный текст. Причина - заголовок без маркера.
           IS_HOTFIX=$(printf '%s' "$PR_TITLE" | tr -d '\r' | grep -ciE '(^|[^[:alnum:]_])hotfix[[:space:][:punct:]]*$' || true)
-          REASON=$(printf '%s' "$PR_TITLE" | sed -E 's/[[:space:][:punct:]]*[Hh][Oo][Tt][Ff][Ii][Xx][[:space:][:punct:]]*$//')
+          # Перед словом срезаем только пробелы и разделители « - », «:», не скобки
+          REASON=$(printf '%s' "$PR_TITLE" | sed -E 's/[[:space:]]*[-:]*[[:space:]]*[Hh][Oo][Tt][Ff][Ii][Xx][[:space:][:punct:]]*$//')
           REASON="${REASON:-причина не указана}"
           ALLOWED="${DEPLOYERS:-$OWNER}"
           if [ "$IS_HOTFIX" -gt 0 ]; then
