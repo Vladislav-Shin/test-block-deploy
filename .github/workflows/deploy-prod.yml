@@ -1,11 +1,15 @@
 name: Deploy prod
 
-# Прод выкатывается АВТОМАТИЧЕСКИ при мёрдже PR в main - как в других
-# проектах. Что можно влить, решают проверки PR (prod-pr-guard.yml: сначала
-# dev, срочно - слово hotfix в конце заголовка) и правило main-prod.
-# Кнопка Run workflow остаётся для повторной выкатки main: нажать могут только
-# люди из переменной PROD_DEPLOYERS (логины через запятую; пусто - владелец).
-# После успеха тег prod-deployed переезжает на выкаченный коммит.
+# Прод выкатывается АВТОМАТИЧЕСКИ при любом мёрдже PR в main - как в других
+# проектах. Бесплатный тариф GitHub не блокирует кнопку Merge в приватном
+# репозитории, поэтому правила только сигналят:
+#  - PR прошёл проверку prod-from-dev (всё уже было в dev) - обычная выкатка;
+#  - проверка красная (или не успела закончиться) - выкатка всё равно идёт
+#    (человек влил на свой риск), а в PR уходит уведомление, кто влил без
+#    проверки на dev (в боевом варианте - ещё Telegram).
+# Кнопка Run workflow - повторная выкатка main: нажать могут только люди из
+# переменной PROD_DEPLOYERS (логины через запятую; пусто - владелец).
+# После выкатки тег prod-deployed переезжает на выкаченный коммит.
 
 on:
   pull_request:
@@ -19,10 +23,12 @@ concurrency:
 
 permissions:
   contents: write # двигать тег prod-deployed
+  checks: read # результат проверки prod-from-dev у влитого PR
+  pull-requests: write # уведомление в PR
 
 jobs:
   deploy:
-    # Деплой только по смерженному PR (просто закрытый - пропускаем) или кнопкой
+    # Только смерженный PR (просто закрытый - пропускаем) или кнопка
     if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     steps:
@@ -41,6 +47,29 @@ jobs:
             *) echo "::error::$ACTOR не может выкатывать прод кнопкой. Разрешено: $ALLOWED (переменная PROD_DEPLOYERS)"; exit 1 ;;
           esac
 
+      - name: Was it on dev
+        # Для мёрджа PR смотрим последний запуск prod-from-dev на последнем
+        # коммите PR. Не success - выкатываем, но отмечаем «мимо dev».
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT" != "pull_request" ]; then
+            echo "nodev=no" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          RESULT=$(gh api "repos/$REPO/commits/$HEAD_SHA/check-runs?check_name=prod-from-dev" \
+            --jq '.check_runs | sort_by(.started_at) | last | .conclusion // "не закончилась"' 2>/dev/null || echo "не найдена")
+          RESULT="${RESULT:-не найдена}"
+          echo "prod-from-dev: $RESULT"
+          if [ "$RESULT" = "success" ]; then
+            echo "nodev=no" >> "$GITHUB_OUTPUT"
+          else
+            echo "nodev=yes" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
@@ -49,7 +78,6 @@ jobs:
 
       - name: What goes to prod
         env:
-          PR_TITLE: ${{ github.event.pull_request.title }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           ACTOR: ${{ github.actor }}
         run: |
@@ -66,12 +94,6 @@ jobs:
             git log --no-merges --format='%h %an: %s' "$BASE..HEAD" || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          # PR влит мимо dev по hotfix - отдельное предупреждение
-          if printf '%s' "$PR_TITLE" | grep -qiE '(^|[^[:alnum:]_])hotfix[[:space:][:punct:]]*$'; then
-            echo "::warning::Прод выкачен по hotfix (мимо dev): PR #$PR_NUMBER, $ACTOR"
-            echo "### ⚠️ Выкачено по hotfix (мимо dev)" >> "$GITHUB_STEP_SUMMARY"
-            # В боевом воркфлоу здесь отправка в Telegram
-          fi
 
       - name: Deploy (тест - вместо сборки и рестарта)
         run: echo "Тут в боевом воркфлоу rsync, docker compose build, up -d"
@@ -80,3 +102,31 @@ jobs:
         run: |
           git tag -f prod-deployed HEAD
           git push -f origin refs/tags/prod-deployed
+
+      - name: Notify - deployed without dev
+        # Уже выкачено: сообщаем, что эти изменения на деве не проверялись
+        if: steps.gate.outputs.nodev == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          MERGED_BY: ${{ github.event.pull_request.merged_by.login }}
+        run: |
+          NOT_IN_DEV=$(git log --no-merges --format='- %h %s' "$HEAD_SHA" ^origin/dev ^HEAD^1 2>/dev/null | head -20)
+          cat > notify.md <<EOF
+          > [!WARNING]
+          > **Выкачено в прод без проверки на dev**
+          >
+          > PR #$PR_NUMBER влил **$MERGED_BY** при красной проверке \`prod-from-dev\`.
+          > Изменения уже на проде. Если что-то сломалось - откатите этот PR.
+
+          **Не проверялись на dev:**
+          ${NOT_IN_DEV:-- (список недоступен)}
+          EOF
+          cat notify.md >> "$GITHUB_STEP_SUMMARY"
+          echo "::warning::Выкачено в прод без проверки на dev: PR #$PR_NUMBER, влил $MERGED_BY"
+          gh pr comment "$PR_NUMBER" --repo "$REPO" --body-file notify.md || true
+          # В боевом воркфлоу здесь отправка в Telegram:
+          # «⚠️ Прод: выкачено без проверки на dev. PR #$PR_NUMBER, влил $MERGED_BY. $PR_URL»
