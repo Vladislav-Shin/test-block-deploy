@@ -1,13 +1,11 @@
 name: Prod PR guard
 
-# Проверки PR в main (= прод, деплой - deploy-prod.yml):
-#  1. prod-branch-name - в прод вливаются только ветки deploy_XXXXXXXX
-#     (deploy_ + 8 цифр). Красная проверка блокирует мёрдж через ruleset
-#     .github/rulesets/main-prod.json; владельцы (Repository admin) в списке
-#     bypass ruleset'а и могут влить любую ветку.
-#  2. prod-pr-contents - комментарий в PR: какие задачи и какие ещё не влитые
-#     ветки уедут в прод вместе с этой (ветку Б создали от ветки А).
-# Гоняем на GitHub-hosted раннере: код PR не должен исполняться на прод-сервере.
+# Проверки PR в main (= прод):
+#  1. prod-from-dev - каждый коммит PR уже есть в dev (сначала проверка на деве).
+#     Перепутали base и открыли PR в main вместо dev - проверка красная.
+#  2. prod-pr-contents - комментарий в PR: какие задачи уедут и какие ещё не
+#     влитые ветки входят в PR (ветку Б создали от ветки А).
+# Имя ветки не важно.
 
 on:
   pull_request:
@@ -18,21 +16,28 @@ permissions:
   contents: read
 
 jobs:
-  prod-branch-name:
-    name: prod-branch-name
+  prod-from-dev:
+    name: prod-from-dev
     runs-on: ubuntu-latest
     steps:
-      - name: Check head branch name
-        # Имя ветки - произвольный текст, в шелл только через env
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Every commit must already be in dev
         env:
-          HEAD_REF: ${{ github.head_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          if [[ "$HEAD_REF" =~ ^deploy_[0-9]{8}$ ]]; then
-            echo "Ветка $HEAD_REF подходит для прода."
-          else
-            echo "::error::В прод (main) вливаются только ветки deploy_XXXXXXXX (deploy_ + 8 цифр), а не '$HEAD_REF'. Соберите ветку deploy_ от main, влейте в неё задачи и откройте PR из неё. Влить другую ветку может только владелец репозитория (bypass)."
+          # Merge-коммиты не считаем: их создаёт GitHub при мёрдже PR
+          NOT_IN_DEV=$(git log --no-merges --format='%h %s' "$HEAD_SHA" ^origin/main ^origin/dev)
+          if [ -n "$NOT_IN_DEV" ]; then
+            echo "::error::Эти коммиты не проходили dev. Сначала влейте ветку в dev и проверьте там."
+            echo "$NOT_IN_DEV"
+            { echo "### ❌ Коммиты не проходили dev"; echo; echo '```'; echo "$NOT_IN_DEV"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
+          echo "Все коммиты PR уже есть в dev."
 
   prod-pr-contents:
     name: prod-pr-contents
@@ -41,10 +46,8 @@ jobs:
       contents: read
       pull-requests: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          # Вся история и все ветки - чтобы найти чужие ветки внутри PR
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha }}
 
@@ -58,9 +61,7 @@ jobs:
           cat report.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Comment PR
-        # Один комментарий на PR: при новых коммитах он обновляется, а не плодится
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          gh pr comment "$PR_NUMBER" --edit-last --create-if-none --body-file report.md
+        run: gh pr comment "$PR_NUMBER" --edit-last --create-if-none --body-file report.md

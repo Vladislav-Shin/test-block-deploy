@@ -1,0 +1,102 @@
+name: Deploy prod
+
+# Прод выкатывается ТОЛЬКО кнопкой: Actions -> Deploy prod -> Run workflow.
+# Мёрдж в main деплой не запускает.
+#  - нажать могут только люди из переменной PROD_DEPLOYERS (логины через
+#    запятую; пусто - только владелец репозитория);
+#  - выкатывается только main;
+#  - всё, что уедет (main после прошлого деплоя), должно быть уже в dev.
+#    Галочка «Срочно, без dev» пропускает проверку, но шлёт предупреждение;
+#  - после успеха тег prod-deployed переезжает на выкаченный коммит -
+#    от него считается «что нового» в следующий раз.
+
+on:
+  workflow_dispatch:
+    inputs:
+      skip_dev_check:
+        description: 'Срочно, без dev (уйдёт предупреждение)'
+        type: boolean
+        default: false
+
+concurrency:
+  group: deploy-prod
+  cancel-in-progress: false
+
+permissions:
+  contents: write # двигать тег prod-deployed
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Who and what
+        env:
+          ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+          DEPLOYERS: ${{ vars.PROD_DEPLOYERS }}
+          REF: ${{ github.ref }}
+        run: |
+          [ "$REF" = "refs/heads/main" ] || { echo "::error::Выкатывать можно только main, а не $REF"; exit 1; }
+          ALLOWED="${DEPLOYERS:-$OWNER}"
+          case ",${ALLOWED// /}," in
+            *",$ACTOR,"*) echo "$ACTOR может выкатывать прод." ;;
+            *) echo "::error::$ACTOR не может выкатывать прод. Разрешено: $ALLOWED (переменная PROD_DEPLOYERS)"; exit 1 ;;
+          esac
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: What goes to prod
+        id: range
+        run: |
+          git fetch -q --tags --force origin
+          if git rev-parse -q --verify refs/tags/prod-deployed >/dev/null; then
+            # Именно SHA, а не имя тега: тег передвинется до шага с предупреждением
+            BASE=$(git rev-parse prod-deployed)
+          else
+            # Первый деплой: тега ещё нет - сравниваем всю историю main
+            BASE=$(git rev-list --max-parents=0 HEAD | tail -1)
+          fi
+          echo "base=$BASE" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Выкатываем $(git rev-parse --short HEAD) (было: $(git rev-parse --short "$BASE"))"
+            echo
+            echo '```'
+            git log --no-merges --format='%h %an: %s' "$BASE..HEAD" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Everything must already be in dev
+        if: ${{ !inputs.skip_dev_check }}
+        env:
+          BASE: ${{ steps.range.outputs.base }}
+        run: |
+          NOT_IN_DEV=$(git log --no-merges --format='%h %an: %s' "$BASE..HEAD" ^origin/dev)
+          if [ -n "$NOT_IN_DEV" ]; then
+            echo "::error::Эти коммиты не проходили dev - деплой остановлен. Влейте их в dev или запустите с галочкой «Срочно, без dev»."
+            echo "$NOT_IN_DEV"
+            { echo "### ❌ Не проходили dev - деплой остановлен"; echo; echo '```'; echo "$NOT_IN_DEV"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "Всё, что уезжает, уже было на dev."
+
+      - name: Deploy (тест - вместо сборки и рестарта)
+        run: echo "Тут в боевом воркфлоу rsync, docker compose build, up -d"
+
+      - name: Move prod-deployed tag
+        run: |
+          git tag -f prod-deployed HEAD
+          git push -f origin refs/tags/prod-deployed
+
+      - name: Warn about skipped dev
+        if: ${{ inputs.skip_dev_check }}
+        env:
+          ACTOR: ${{ github.triggering_actor }}
+          BASE: ${{ steps.range.outputs.base }}
+        run: |
+          NOT_IN_DEV=$(git log --no-merges --format='%h %an: %s' "$BASE..HEAD" ^origin/dev)
+          MSG="⚠️ Прод выкачен БЕЗ проверки dev. Кто: $ACTOR"
+          echo "::warning::$MSG"
+          { echo "### $MSG"; echo; echo "Не проходили dev:"; echo '```'; echo "${NOT_IN_DEV:-(всё было на dev)}"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          # В боевом воркфлоу здесь отправка в Telegram (TELEGRAM_BOT_TOKEN)
