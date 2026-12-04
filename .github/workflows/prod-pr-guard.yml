@@ -92,7 +92,7 @@ jobs:
             esac
           fi
           { echo "### ❌ Коммиты не проходили dev"; echo; echo '```'; echo "$NOT_IN_DEV"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          fail "Эти коммиты не проходили dev. Сначала влейте ветку в dev. Срочно в прод: разрешённый человек ($ALLOWED) ставит слово hotfix в конец заголовка PR."
+          fail "Эти коммиты не проходили dev - после мёрджа прод не обновится. Сначала влейте ветку в dev. Срочно в прод: владелец ($ALLOWED) ставит слово hotfix в конец заголовка PR до мёрджа."
 
       - name: Build report
         env:
@@ -112,8 +112,9 @@ jobs:
               echo
             elif [ "$RESULT" != "pass" ]; then
               echo "> [!CAUTION]"
-              echo "> **Не проходило dev - влить нельзя.** Сначала влейте ветку в dev."
-              echo "> Срочно в прод: разрешённый человек ставит слово \`hotfix\` в конец заголовка PR."
+              echo "> **Не проходило dev - прод не обновится.** Влить PR можно, но деплой его не выкатит."
+              echo "> Сначала влейте ветку в dev."
+              echo "> Срочно в прод: владелец ставит слово \`hotfix\` в конец заголовка PR **до мёрджа**."
               echo
             fi
             bash scripts/ci/prod-pr-contents.sh "origin/$BASE_REF" "$HEAD_SHA" "$HEAD_REF"
