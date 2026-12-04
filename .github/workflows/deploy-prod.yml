@@ -1,22 +1,17 @@
 name: Deploy prod
 
-# Прод выкатывается ТОЛЬКО кнопкой: Actions -> Deploy prod -> Run workflow.
-# Мёрдж в main деплой не запускает.
-#  - нажать могут только люди из переменной PROD_DEPLOYERS (логины через
-#    запятую; пусто - только владелец репозитория);
-#  - выкатывается только main;
-#  - всё, что уедет (main после прошлого деплоя), должно быть уже в dev.
-#    Галочка «Срочно, без dev» пропускает проверку, но шлёт предупреждение;
-#  - после успеха тег prod-deployed переезжает на выкаченный коммит -
-#    от него считается «что нового» в следующий раз.
+# Прод выкатывается АВТОМАТИЧЕСКИ при мёрдже PR в main - как в других
+# проектах. Что можно влить, решают проверки PR (prod-pr-guard.yml: сначала
+# dev, срочно - слово hotfix в конце заголовка) и правило main-prod.
+# Кнопка Run workflow остаётся для повторной выкатки main: нажать могут только
+# люди из переменной PROD_DEPLOYERS (логины через запятую; пусто - владелец).
+# После успеха тег prod-deployed переезжает на выкаченный коммит.
 
 on:
+  pull_request:
+    types: [closed]
+    branches: [main]
   workflow_dispatch:
-    inputs:
-      skip_dev_check:
-        description: 'Срочно, без dev (уйдёт предупреждение)'
-        type: boolean
-        default: false
 
 concurrency:
   group: deploy-prod
@@ -27,9 +22,12 @@ permissions:
 
 jobs:
   deploy:
+    # Деплой только по смерженному PR (просто закрытый - пропускаем) или кнопкой
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     steps:
-      - name: Who and what
+      - name: Who can press the button
+        if: github.event_name == 'workflow_dispatch'
         env:
           ACTOR: ${{ github.triggering_actor }}
           OWNER: ${{ github.repository_owner }}
@@ -40,46 +38,40 @@ jobs:
           ALLOWED="${DEPLOYERS:-$OWNER}"
           case ",${ALLOWED// /}," in
             *",$ACTOR,"*) echo "$ACTOR может выкатывать прод." ;;
-            *) echo "::error::$ACTOR не может выкатывать прод. Разрешено: $ALLOWED (переменная PROD_DEPLOYERS)"; exit 1 ;;
+            *) echo "::error::$ACTOR не может выкатывать прод кнопкой. Разрешено: $ALLOWED (переменная PROD_DEPLOYERS)"; exit 1 ;;
           esac
 
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          # Для merged PR - итоговый merge-коммит main, для кнопки - main
+          ref: ${{ github.event.pull_request.merge_commit_sha || github.ref }}
 
       - name: What goes to prod
-        id: range
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          ACTOR: ${{ github.actor }}
         run: |
           git fetch -q --tags --force origin
           if git rev-parse -q --verify refs/tags/prod-deployed >/dev/null; then
-            # Именно SHA, а не имя тега: тег передвинется до шага с предупреждением
             BASE=$(git rev-parse prod-deployed)
           else
-            # Первый деплой: тега ещё нет - сравниваем всю историю main
             BASE=$(git rev-list --max-parents=0 HEAD | tail -1)
           fi
-          echo "base=$BASE" >> "$GITHUB_OUTPUT"
           {
-            echo "## Выкатываем $(git rev-parse --short HEAD) (было: $(git rev-parse --short "$BASE"))"
+            echo "## Выкатываем $(git rev-parse --short HEAD)${PR_NUMBER:+ (PR #$PR_NUMBER)}, кто: $ACTOR"
             echo
             echo '```'
             git log --no-merges --format='%h %an: %s' "$BASE..HEAD" || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Everything must already be in dev
-        if: ${{ !inputs.skip_dev_check }}
-        env:
-          BASE: ${{ steps.range.outputs.base }}
-        run: |
-          NOT_IN_DEV=$(git log --no-merges --format='%h %an: %s' "$BASE..HEAD" ^origin/dev)
-          if [ -n "$NOT_IN_DEV" ]; then
-            echo "::error::Эти коммиты не проходили dev - деплой остановлен. Влейте их в dev или запустите с галочкой «Срочно, без dev»."
-            echo "$NOT_IN_DEV"
-            { echo "### ❌ Не проходили dev - деплой остановлен"; echo; echo '```'; echo "$NOT_IN_DEV"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-            exit 1
+          # PR влит мимо dev по hotfix - отдельное предупреждение
+          if printf '%s' "$PR_TITLE" | grep -qiE '(^|[^[:alnum:]_])hotfix[[:space:][:punct:]]*$'; then
+            echo "::warning::Прод выкачен по hotfix (мимо dev): PR #$PR_NUMBER, $ACTOR"
+            echo "### ⚠️ Выкачено по hotfix (мимо dev)" >> "$GITHUB_STEP_SUMMARY"
+            # В боевом воркфлоу здесь отправка в Telegram
           fi
-          echo "Всё, что уезжает, уже было на dev."
 
       - name: Deploy (тест - вместо сборки и рестарта)
         run: echo "Тут в боевом воркфлоу rsync, docker compose build, up -d"
@@ -88,15 +80,3 @@ jobs:
         run: |
           git tag -f prod-deployed HEAD
           git push -f origin refs/tags/prod-deployed
-
-      - name: Warn about skipped dev
-        if: ${{ inputs.skip_dev_check }}
-        env:
-          ACTOR: ${{ github.triggering_actor }}
-          BASE: ${{ steps.range.outputs.base }}
-        run: |
-          NOT_IN_DEV=$(git log --no-merges --format='%h %an: %s' "$BASE..HEAD" ^origin/dev)
-          MSG="⚠️ Прод выкачен БЕЗ проверки dev. Кто: $ACTOR"
-          echo "::warning::$MSG"
-          { echo "### $MSG"; echo; echo "Не проходили dev:"; echo '```'; echo "${NOT_IN_DEV:-(всё было на dev)}"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          # В боевом воркфлоу здесь отправка в Telegram (TELEGRAM_BOT_TOKEN)
