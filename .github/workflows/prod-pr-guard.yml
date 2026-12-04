@@ -1,13 +1,15 @@
 name: Prod PR guard
 
-# Проверки PR в main (= прод, деплой - deploy-prod.yml):
-#  1. prod-branch-name - в прод вливаются только ветки deploy_XXXXXXXX
-#     (deploy_ + 8 цифр). Красная проверка блокирует мёрдж через ruleset
-#     .github/rulesets/main-prod.json; владельцы (Repository admin) в списке
-#     bypass ruleset'а и могут влить любую ветку.
-#  2. prod-pr-contents - комментарий в PR: какие задачи и какие ещё не влитые
-#     ветки уедут в прод вместе с этой (ветку Б создали от ветки А).
-# Гоняем на GitHub-hosted раннере: код PR не должен исполняться на прод-сервере.
+# Проверки PR в main (= прод):
+#  1. prod-from-dev - каждый коммит PR уже есть в dev (сначала проверка на деве).
+#     Перепутали base и открыли PR в main вместо dev - проверка красная.
+#     Срочно в прод мимо dev: разрешённый человек (PROD_DEPLOYERS, пусто -
+#     владелец репозитория) ставит слово hotfix в КОНЕЦ заголовка PR:
+#     «Падает оплата hotfix». Регистр не важен; в начале/середине - не маркер.
+#     Проверка перезапускается сама (событие edited) и пропускает PR.
+#  2. prod-pr-contents - комментарий в PR: какие задачи уедут, какие ещё не
+#     влитые ветки входят в PR, и был ли обход dev (кто, почему).
+# Имя ветки не важно.
 
 on:
   pull_request:
@@ -18,33 +20,91 @@ permissions:
   contents: read
 
 jobs:
-  prod-branch-name:
-    name: prod-branch-name
+  prod-from-dev:
+    name: prod-from-dev
     runs-on: ubuntu-latest
+    outputs:
+      not_in_dev: ${{ steps.check.outputs.not_in_dev }}
+      force_by: ${{ steps.check.outputs.force_by }}
+      force_reason: ${{ steps.check.outputs.force_reason }}
     steps:
-      - name: Check head branch name
-        # Имя ветки - произвольный текст, в шелл только через env
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Every commit must already be in dev (or hotfix)
+        id: check
+        # Описание PR и логины - произвольный текст, в шелл только через env
         env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
           HEAD_REF: ${{ github.head_ref }}
+          SENDER: ${{ github.event.sender.login }}
+          OWNER: ${{ github.repository_owner }}
+          DEPLOYERS: ${{ vars.PROD_DEPLOYERS }}
         run: |
-          if [[ "$HEAD_REF" =~ ^deploy_[0-9]{8}$ ]]; then
-            echo "Ветка $HEAD_REF подходит для прода."
-          else
-            echo "::error::В прод (main) вливаются только ветки deploy_XXXXXXXX (deploy_ + 8 цифр), а не '$HEAD_REF'. Соберите ветку deploy_ от main, влейте в неё задачи и откройте PR из неё. Влить другую ветку может только владелец репозитория (bypass)."
-            exit 1
+          # Merge-коммиты не считаем: их создаёт GitHub при мёрдже PR
+          NOT_IN_DEV=$(git log --no-merges --format='%h %s' "$HEAD_SHA" ^origin/main ^origin/dev)
+          if [ -z "$NOT_IN_DEV" ]; then
+            echo "Все коммиты PR уже есть в dev."
+            exit 0
           fi
+          echo "not_in_dev=$(printf '%s\n' "$NOT_IN_DEV" | grep -c .)" >> "$GITHUB_OUTPUT"
+          echo "Не проходили dev:"; echo "$NOT_IN_DEV"
+
+          # Маркер - слово hotfix (любой регистр) в КОНЦЕ заголовка PR.
+          # В начале или в середине - обычный текст. Причина - заголовок без маркера.
+          IS_HOTFIX=$(printf '%s' "$PR_TITLE" | tr -d '\r' | grep -ciE '(^|[^[:alnum:]_])hotfix[[:space:][:punct:]]*$' || true)
+          REASON=$(printf '%s' "$PR_TITLE" | sed -E 's/[[:space:][:punct:]]*[Hh][Oo][Tt][Ff][Ii][Xx][[:space:][:punct:]]*$//')
+          REASON="${REASON:-причина не указана}"
+          ALLOWED="${DEPLOYERS:-$OWNER}"
+          # Заголовок, который GitHub подставил сам, не считается: при одном
+          # коммите это текст коммита, при нескольких - имя ветки. Так hotfix
+          # попал бы в конец без ручного решения (например, его написал
+          # ИИ-агент). Маркер ставится только руками.
+          if [ "$IS_HOTFIX" -gt 0 ]; then
+            if git log --format='%B' "$HEAD_SHA" ^origin/main | grep -qiE '(^|[^[:alnum:]_])hotfix[[:space:][:punct:]]*$'; then
+              echo "::error::Строка коммита заканчивается на hotfix - маркер не засчитывается. Перепишите сообщение коммита (git commit --amend) и поставьте hotfix в конец заголовка PR вручную."
+              exit 1
+            fi
+            if printf '%s' "$HEAD_REF" | grep -qiE 'hotfix[^[:alnum:]]*$'; then
+              echo "::error::Имя ветки заканчивается на hotfix - GitHub мог сам подставить его в заголовок, маркер не засчитывается. Переименуйте ветку."
+              exit 1
+            fi
+          fi
+          if [ "$IS_HOTFIX" -gt 0 ]; then
+            case ",${ALLOWED// /}," in
+              *",$SENDER,"*)
+                echo "force_by=$SENDER" >> "$GITHUB_OUTPUT"
+                echo "force_reason=$REASON" >> "$GITHUB_OUTPUT"
+                echo "::warning::Мимо dev по hotfix. Разрешил: $SENDER. Причина: $REASON"
+                { echo "### ⚠️ Мимо dev по hotfix"; echo "Разрешил: **$SENDER**, причина: $REASON"; } >> "$GITHUB_STEP_SUMMARY"
+                # В боевом воркфлоу здесь отправка в Telegram
+                exit 0
+                ;;
+              *)
+                echo "::error::hotfix может засчитать только: $ALLOWED. Последнее действие в PR сделал $SENDER - пусть разрешённый человек отредактирует заголовок PR."
+                exit 1
+                ;;
+            esac
+          fi
+          echo "::error::Эти коммиты не проходили dev. Сначала влейте ветку в dev. Срочно в прод: разрешённый человек ($ALLOWED) ставит слово hotfix в конец заголовка PR."
+          { echo "### ❌ Коммиты не проходили dev"; echo; echo '```'; echo "$NOT_IN_DEV"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit 1
 
   prod-pr-contents:
     name: prod-pr-contents
+    needs: prod-from-dev
+    # Комментарий нужен и когда проверка dev красная
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
       pull-requests: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          # Вся история и все ветки - чтобы найти чужие ветки внутри PR
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha }}
 
@@ -53,14 +113,29 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           HEAD_REF: ${{ github.head_ref }}
+          DEV_RESULT: ${{ needs.prod-from-dev.result }}
+          NOT_IN_DEV: ${{ needs.prod-from-dev.outputs.not_in_dev }}
+          FORCE_BY: ${{ needs.prod-from-dev.outputs.force_by }}
+          FORCE_REASON: ${{ needs.prod-from-dev.outputs.force_reason }}
         run: |
-          bash scripts/ci/prod-pr-contents.sh "origin/$BASE_REF" "$HEAD_SHA" "$HEAD_REF" > report.md
+          {
+            if [ -n "$FORCE_BY" ]; then
+              echo "> [!WARNING]"
+              echo "> **Мимо dev по hotfix.** Разрешил: **$FORCE_BY**. Причина: $FORCE_REASON"
+              echo "> Коммитов не с dev: $NOT_IN_DEV."
+              echo
+            elif [ "$DEV_RESULT" = "failure" ]; then
+              echo "> [!CAUTION]"
+              echo "> **Не проходило dev - влить нельзя.** Сначала влейте ветку в dev."
+              echo "> Срочно в прод: разрешённый человек ставит слово \`hotfix\` в конец заголовка PR."
+              echo
+            fi
+            bash scripts/ci/prod-pr-contents.sh "origin/$BASE_REF" "$HEAD_SHA" "$HEAD_REF"
+          } > report.md
           cat report.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Comment PR
-        # Один комментарий на PR: при новых коммитах он обновляется, а не плодится
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          gh pr comment "$PR_NUMBER" --edit-last --create-if-none --body-file report.md
+        run: gh pr comment "$PR_NUMBER" --edit-last --create-if-none --body-file report.md
