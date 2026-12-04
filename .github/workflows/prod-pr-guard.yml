@@ -4,8 +4,8 @@ name: Prod PR guard
 #  1. prod-from-dev - каждый коммит PR уже есть в dev (сначала проверка на деве).
 #     Перепутали base и открыли PR в main вместо dev - проверка красная.
 #     Срочно в прод мимо dev: разрешённый человек (PROD_DEPLOYERS, пусто -
-#     владелец репозитория) пишет --force в начале заголовка PR или отдельной
-#     строкой в описании, можно с причиной: «--force падает оплата».
+#     владелец репозитория) пишет [hotfix] в заголовке или описании PR,
+#     можно с причиной: «[hotfix] падает оплата». Регистр не важен.
 #     Проверка перезапускается сама (событие edited) и пропускает PR.
 #  2. prod-pr-contents - комментарий в PR: какие задачи уедут, какие ещё не
 #     влитые ветки входят в PR, и был ли обход dev (кто, почему).
@@ -33,7 +33,7 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha }}
 
-      - name: Every commit must already be in dev (or --force)
+      - name: Every commit must already be in dev (or [hotfix])
         id: check
         # Описание PR и логины - произвольный текст, в шелл только через env
         env:
@@ -53,16 +53,16 @@ jobs:
           echo "not_in_dev=$(printf '%s\n' "$NOT_IN_DEV" | grep -c .)" >> "$GITHUB_OUTPUT"
           echo "Не проходили dev:"; echo "$NOT_IN_DEV"
 
-          # --force в начале заголовка или отдельной строкой в описании
-          FORCE_LINE=$( { printf '%s\n' "$PR_TITLE"; printf '%s\n' "$PR_BODY"; } | tr -d '\r' | grep -E -m1 '^[[:space:]]*--force([[:space:]:]|$)' || true)
-          REASON=$(printf '%s' "$FORCE_LINE" | sed -E 's/^[[:space:]]*--force[[:space:]:]*//')
+          # [hotfix] в любом месте заголовка или описания; причина - эта строка без маркера
+          FORCE_LINE=$( { printf '%s\n' "$PR_TITLE"; printf '%s\n' "$PR_BODY"; } | tr -d '\r' | grep -iE -m1 '\[hotfix\]' || true)
+          REASON=$(printf '%s' "$FORCE_LINE" | sed -E 's/\[[Hh][Oo][Tt][Ff][Ii][Xx]\][[:space:]:-]*//; s/^[[:space:]]+//; s/[[:space:]]+$//')
           REASON="${REASON:-причина не указана}"
           ALLOWED="${DEPLOYERS:-$OWNER}"
           # Маркер из сообщения коммита не считается: GitHub сам подставляет
-          # текст коммита в заголовок PR, и --force попал бы туда без ручного
+          # текст коммита в заголовок PR, и [hotfix] попал бы туда без ручного
           # решения (например, его написал ИИ-агент). Ставится только руками.
-          if [ -n "$FORCE_LINE" ] && git log --format='%B' "$HEAD_SHA" ^origin/main | grep -qE '(^|[[:space:]])--force([[:space:]:]|$)'; then
-            echo "::error::--force есть в сообщении коммита - такой маркер не засчитывается. Уберите его из коммита (git commit --amend) и поставьте вручную в заголовке или описании PR."
+          if [ -n "$FORCE_LINE" ] && git log --format='%B' "$HEAD_SHA" ^origin/main | grep -qiE '\[hotfix\]'; then
+            echo "::error::[hotfix] есть в сообщении коммита - такой маркер не засчитывается. Уберите его из коммита (git commit --amend) и поставьте вручную в заголовке или описании PR."
             exit 1
           fi
           if [ -n "$FORCE_LINE" ]; then
@@ -70,18 +70,18 @@ jobs:
               *",$SENDER,"*)
                 echo "force_by=$SENDER" >> "$GITHUB_OUTPUT"
                 echo "force_reason=$REASON" >> "$GITHUB_OUTPUT"
-                echo "::warning::Мимо dev по --force. Разрешил: $SENDER. Причина: $REASON"
-                { echo "### ⚠️ Мимо dev по --force"; echo "Разрешил: **$SENDER**, причина: $REASON"; } >> "$GITHUB_STEP_SUMMARY"
+                echo "::warning::Мимо dev по [hotfix]. Разрешил: $SENDER. Причина: $REASON"
+                { echo "### ⚠️ Мимо dev по [hotfix]"; echo "Разрешил: **$SENDER**, причина: $REASON"; } >> "$GITHUB_STEP_SUMMARY"
                 # В боевом воркфлоу здесь отправка в Telegram
                 exit 0
                 ;;
               *)
-                echo "::error::--force может засчитать только: $ALLOWED. Последнее действие в PR сделал $SENDER - пусть разрешённый человек отредактирует заголовок или описание PR."
+                echo "::error::[hotfix] может засчитать только: $ALLOWED. Последнее действие в PR сделал $SENDER - пусть разрешённый человек отредактирует заголовок или описание PR."
                 exit 1
                 ;;
             esac
           fi
-          echo "::error::Эти коммиты не проходили dev. Сначала влейте ветку в dev. Срочно в прод: разрешённый человек ($ALLOWED) дописывает --force в начало заголовка PR или строкой в описание."
+          echo "::error::Эти коммиты не проходили dev. Сначала влейте ветку в dev. Срочно в прод: разрешённый человек ($ALLOWED) пишет [hotfix] в заголовке или описании PR."
           { echo "### ❌ Коммиты не проходили dev"; echo; echo '```'; echo "$NOT_IN_DEV"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit 1
 
@@ -113,13 +113,13 @@ jobs:
           {
             if [ -n "$FORCE_BY" ]; then
               echo "> [!WARNING]"
-              echo "> **Мимо dev по --force.** Разрешил: **$FORCE_BY**. Причина: $FORCE_REASON"
+              echo "> **Мимо dev по [hotfix].** Разрешил: **$FORCE_BY**. Причина: $FORCE_REASON"
               echo "> Коммитов не с dev: $NOT_IN_DEV."
               echo
             elif [ "$DEV_RESULT" = "failure" ]; then
               echo "> [!CAUTION]"
               echo "> **Не проходило dev - влить нельзя.** Сначала влейте ветку в dev."
-              echo "> Срочно в прод: разрешённый человек дописывает \`--force\` в начало заголовка PR или строкой в описание."
+              echo "> Срочно в прод: разрешённый человек пишет \`[hotfix]\` в заголовке или описании PR."
               echo
             fi
             bash scripts/ci/prod-pr-contents.sh "origin/$BASE_REF" "$HEAD_SHA" "$HEAD_REF"
