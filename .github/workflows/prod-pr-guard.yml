@@ -1,0 +1,66 @@
+name: Prod PR guard
+
+# Проверки PR в main (= прод, деплой - deploy-prod.yml):
+#  1. prod-branch-name - в прод вливаются только ветки deploy_XXXXXXXX
+#     (deploy_ + 8 цифр). Красная проверка блокирует мёрдж через ruleset
+#     .github/rulesets/main-prod.json; владельцы (Repository admin) в списке
+#     bypass ruleset'а и могут влить любую ветку.
+#  2. prod-pr-contents - комментарий в PR: какие задачи и какие ещё не влитые
+#     ветки уедут в прод вместе с этой (ветку Б создали от ветки А).
+# Гоняем на GitHub-hosted раннере: код PR не должен исполняться на прод-сервере.
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited]
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  prod-branch-name:
+    name: prod-branch-name
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check head branch name
+        # Имя ветки - произвольный текст, в шелл только через env
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          if [[ "$HEAD_REF" =~ ^deploy_[0-9]{8}$ ]]; then
+            echo "Ветка $HEAD_REF подходит для прода."
+          else
+            echo "::error::В прод (main) вливаются только ветки deploy_XXXXXXXX (deploy_ + 8 цифр), а не '$HEAD_REF'. Соберите ветку deploy_ от main, влейте в неё задачи и откройте PR из неё. Влить другую ветку может только владелец репозитория (bypass)."
+            exit 1
+          fi
+
+  prod-pr-contents:
+    name: prod-pr-contents
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # Вся история и все ветки - чтобы найти чужие ветки внутри PR
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Build report
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          bash scripts/ci/prod-pr-contents.sh "origin/$BASE_REF" "$HEAD_SHA" "$HEAD_REF" > report.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Comment PR
+        # Один комментарий на PR: при новых коммитах он обновляется, а не плодится
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          gh pr comment "$PR_NUMBER" --edit-last --create-if-none --body-file report.md
