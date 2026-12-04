@@ -4,8 +4,8 @@ name: Prod PR guard
 #  1. prod-from-dev - каждый коммит PR уже есть в dev (сначала проверка на деве).
 #     Перепутали base и открыли PR в main вместо dev - проверка красная.
 #     Срочно в прод мимо dev: разрешённый человек (PROD_DEPLOYERS, пусто -
-#     владелец репозитория) пишет [hotfix] в заголовке или описании PR,
-#     можно с причиной: «[hotfix] падает оплата». Регистр не важен.
+#     владелец репозитория) ставит слово hotfix в КОНЕЦ заголовка PR:
+#     «Падает оплата hotfix». Регистр не важен; в начале/середине - не маркер.
 #     Проверка перезапускается сама (событие edited) и пропускает PR.
 #  2. prod-pr-contents - комментарий в PR: какие задачи уедут, какие ещё не
 #     влитые ветки входят в PR, и был ли обход dev (кто, почему).
@@ -33,13 +33,13 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha }}
 
-      - name: Every commit must already be in dev (or [hotfix])
+      - name: Every commit must already be in dev (or hotfix)
         id: check
         # Описание PR и логины - произвольный текст, в шелл только через env
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_BODY: ${{ github.event.pull_request.body }}
           PR_TITLE: ${{ github.event.pull_request.title }}
+          HEAD_REF: ${{ github.head_ref }}
           SENDER: ${{ github.event.sender.login }}
           OWNER: ${{ github.repository_owner }}
           DEPLOYERS: ${{ vars.PROD_DEPLOYERS }}
@@ -53,35 +53,43 @@ jobs:
           echo "not_in_dev=$(printf '%s\n' "$NOT_IN_DEV" | grep -c .)" >> "$GITHUB_OUTPUT"
           echo "Не проходили dev:"; echo "$NOT_IN_DEV"
 
-          # [hotfix] в любом месте заголовка или описания; причина - эта строка без маркера
-          FORCE_LINE=$( { printf '%s\n' "$PR_TITLE"; printf '%s\n' "$PR_BODY"; } | tr -d '\r' | grep -iE -m1 '\[hotfix\]' || true)
-          REASON=$(printf '%s' "$FORCE_LINE" | sed -E 's/\[[Hh][Oo][Tt][Ff][Ii][Xx]\][[:space:]:-]*//; s/^[[:space:]]+//; s/[[:space:]]+$//')
+          # Маркер - слово hotfix (любой регистр) в КОНЦЕ заголовка PR.
+          # В начале или в середине - обычный текст. Причина - заголовок без маркера.
+          IS_HOTFIX=$(printf '%s' "$PR_TITLE" | tr -d '\r' | grep -ciE '(^|[^[:alnum:]_])hotfix[[:space:][:punct:]]*$' || true)
+          REASON=$(printf '%s' "$PR_TITLE" | sed -E 's/[[:space:][:punct:]]*[Hh][Oo][Tt][Ff][Ii][Xx][[:space:][:punct:]]*$//')
           REASON="${REASON:-причина не указана}"
           ALLOWED="${DEPLOYERS:-$OWNER}"
-          # Маркер из сообщения коммита не считается: GitHub сам подставляет
-          # текст коммита в заголовок PR, и [hotfix] попал бы туда без ручного
-          # решения (например, его написал ИИ-агент). Ставится только руками.
-          if [ -n "$FORCE_LINE" ] && git log --format='%B' "$HEAD_SHA" ^origin/main | grep -qiE '\[hotfix\]'; then
-            echo "::error::[hotfix] есть в сообщении коммита - такой маркер не засчитывается. Уберите его из коммита (git commit --amend) и поставьте вручную в заголовке или описании PR."
-            exit 1
+          # Заголовок, который GitHub подставил сам, не считается: при одном
+          # коммите это текст коммита, при нескольких - имя ветки. Так hotfix
+          # попал бы в конец без ручного решения (например, его написал
+          # ИИ-агент). Маркер ставится только руками.
+          if [ "$IS_HOTFIX" -gt 0 ]; then
+            if git log --format='%B' "$HEAD_SHA" ^origin/main | grep -qiE '(^|[^[:alnum:]_])hotfix[[:space:][:punct:]]*$'; then
+              echo "::error::Строка коммита заканчивается на hotfix - маркер не засчитывается. Перепишите сообщение коммита (git commit --amend) и поставьте hotfix в конец заголовка PR вручную."
+              exit 1
+            fi
+            if printf '%s' "$HEAD_REF" | grep -qiE 'hotfix[^[:alnum:]]*$'; then
+              echo "::error::Имя ветки заканчивается на hotfix - GitHub мог сам подставить его в заголовок, маркер не засчитывается. Переименуйте ветку."
+              exit 1
+            fi
           fi
-          if [ -n "$FORCE_LINE" ]; then
+          if [ "$IS_HOTFIX" -gt 0 ]; then
             case ",${ALLOWED// /}," in
               *",$SENDER,"*)
                 echo "force_by=$SENDER" >> "$GITHUB_OUTPUT"
                 echo "force_reason=$REASON" >> "$GITHUB_OUTPUT"
-                echo "::warning::Мимо dev по [hotfix]. Разрешил: $SENDER. Причина: $REASON"
-                { echo "### ⚠️ Мимо dev по [hotfix]"; echo "Разрешил: **$SENDER**, причина: $REASON"; } >> "$GITHUB_STEP_SUMMARY"
+                echo "::warning::Мимо dev по hotfix. Разрешил: $SENDER. Причина: $REASON"
+                { echo "### ⚠️ Мимо dev по hotfix"; echo "Разрешил: **$SENDER**, причина: $REASON"; } >> "$GITHUB_STEP_SUMMARY"
                 # В боевом воркфлоу здесь отправка в Telegram
                 exit 0
                 ;;
               *)
-                echo "::error::[hotfix] может засчитать только: $ALLOWED. Последнее действие в PR сделал $SENDER - пусть разрешённый человек отредактирует заголовок или описание PR."
+                echo "::error::hotfix может засчитать только: $ALLOWED. Последнее действие в PR сделал $SENDER - пусть разрешённый человек отредактирует заголовок PR."
                 exit 1
                 ;;
             esac
           fi
-          echo "::error::Эти коммиты не проходили dev. Сначала влейте ветку в dev. Срочно в прод: разрешённый человек ($ALLOWED) пишет [hotfix] в заголовке или описании PR."
+          echo "::error::Эти коммиты не проходили dev. Сначала влейте ветку в dev. Срочно в прод: разрешённый человек ($ALLOWED) ставит слово hotfix в конец заголовка PR."
           { echo "### ❌ Коммиты не проходили dev"; echo; echo '```'; echo "$NOT_IN_DEV"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit 1
 
@@ -113,13 +121,13 @@ jobs:
           {
             if [ -n "$FORCE_BY" ]; then
               echo "> [!WARNING]"
-              echo "> **Мимо dev по [hotfix].** Разрешил: **$FORCE_BY**. Причина: $FORCE_REASON"
+              echo "> **Мимо dev по hotfix.** Разрешил: **$FORCE_BY**. Причина: $FORCE_REASON"
               echo "> Коммитов не с dev: $NOT_IN_DEV."
               echo
             elif [ "$DEV_RESULT" = "failure" ]; then
               echo "> [!CAUTION]"
               echo "> **Не проходило dev - влить нельзя.** Сначала влейте ветку в dev."
-              echo "> Срочно в прод: разрешённый человек пишет \`[hotfix]\` в заголовке или описании PR."
+              echo "> Срочно в прод: разрешённый человек ставит слово \`hotfix\` в конец заголовка PR."
               echo
             fi
             bash scripts/ci/prod-pr-contents.sh "origin/$BASE_REF" "$HEAD_SHA" "$HEAD_REF"
