@@ -1,15 +1,16 @@
 name: Prod PR guard
 
-# Проверки PR в main (= прод):
-#  1. prod-from-dev - каждый коммит PR уже есть в dev (сначала проверка на деве).
+# Проверка PR в main (= прод), одна задача prod-from-dev:
+#  1. Каждый коммит PR уже есть в dev (сначала проверка на деве).
 #     Перепутали base и открыли PR в main вместо dev - проверка красная.
 #     Срочно в прод мимо dev: разрешённый человек (PROD_DEPLOYERS, пусто -
 #     владелец репозитория) ставит слово hotfix в КОНЕЦ заголовка PR:
 #     «Падает оплата hotfix». Регистр не важен; в начале/середине - не маркер.
 #     Проверка перезапускается сама (событие edited) и пропускает PR.
-#  2. prod-pr-contents - комментарий в PR: какие задачи уедут, какие ещё не
-#     влитые ветки входят в PR, и был ли обход dev (кто, почему).
-# Имя ветки не важно.
+#  2. Комментарий в PR: какие задачи уедут, какие ещё не влитые ветки входят
+#     в PR, и был ли обход dev (кто, почему).
+# Одна задача, а не две: одна машина и одно скачивание репозитория вместо двух
+# по очереди - проверка в 2 раза быстрее. Имя ветки не важно.
 
 on:
   pull_request:
@@ -18,24 +19,26 @@ on:
 
 permissions:
   contents: read
+  pull-requests: write
 
 jobs:
   prod-from-dev:
     name: prod-from-dev
     runs-on: ubuntu-latest
-    outputs:
-      not_in_dev: ${{ steps.check.outputs.not_in_dev }}
-      force_by: ${{ steps.check.outputs.force_by }}
-      force_reason: ${{ steps.check.outputs.force_reason }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
+          # Вся история и все ветки, но без содержимого старых файлов
+          # (blob:none) - для git log хватает, качается в разы быстрее
           fetch-depth: 0
+          filter: blob:none
           ref: ${{ github.event.pull_request.head.sha }}
 
       - name: Every commit must already be in dev (or hotfix)
         id: check
-        # Описание PR и логины - произвольный текст, в шелл только через env
+        # Заголовок PR и логины - произвольный текст, в шелл только через env.
+        # Шаг не падает сам: итог в outputs.result, красим задачу последним
+        # шагом - чтобы комментарий в PR появился и при красной проверке.
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_TITLE: ${{ github.event.pull_request.title }}
@@ -44,10 +47,12 @@ jobs:
           OWNER: ${{ github.repository_owner }}
           DEPLOYERS: ${{ vars.PROD_DEPLOYERS }}
         run: |
+          fail() { echo "::error::$1"; echo "result=fail" >> "$GITHUB_OUTPUT"; exit 0; }
           # Merge-коммиты не считаем: их создаёт GitHub при мёрдже PR
           NOT_IN_DEV=$(git log --no-merges --format='%h %s' "$HEAD_SHA" ^origin/main ^origin/dev)
           if [ -z "$NOT_IN_DEV" ]; then
             echo "Все коммиты PR уже есть в dev."
+            echo "result=pass" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "not_in_dev=$(printf '%s\n' "$NOT_IN_DEV" | grep -c .)" >> "$GITHUB_OUTPUT"
@@ -59,64 +64,44 @@ jobs:
           REASON=$(printf '%s' "$PR_TITLE" | sed -E 's/[[:space:][:punct:]]*[Hh][Oo][Tt][Ff][Ii][Xx][[:space:][:punct:]]*$//')
           REASON="${REASON:-причина не указана}"
           ALLOWED="${DEPLOYERS:-$OWNER}"
-          # Заголовок, который GitHub подставил сам, не считается: при одном
-          # коммите это текст коммита, при нескольких - имя ветки. Так hotfix
-          # попал бы в конец без ручного решения (например, его написал
-          # ИИ-агент). Маркер ставится только руками.
           if [ "$IS_HOTFIX" -gt 0 ]; then
+            # Заголовок, который GitHub подставил сам, не считается: при одном
+            # коммите это текст коммита, при нескольких - имя ветки. Так hotfix
+            # попал бы в конец без ручного решения (например, его написал
+            # ИИ-агент). Маркер ставится только руками.
             if git log --format='%B' "$HEAD_SHA" ^origin/main | grep -qiE '(^|[^[:alnum:]_])hotfix[[:space:][:punct:]]*$'; then
-              echo "::error::Строка коммита заканчивается на hotfix - маркер не засчитывается. Перепишите сообщение коммита (git commit --amend) и поставьте hotfix в конец заголовка PR вручную."
-              exit 1
+              fail "Строка коммита заканчивается на hotfix - маркер не засчитывается. Перепишите сообщение коммита (git commit --amend) и поставьте hotfix в конец заголовка PR вручную."
             fi
             if printf '%s' "$HEAD_REF" | grep -qiE 'hotfix[^[:alnum:]]*$'; then
-              echo "::error::Имя ветки заканчивается на hotfix - GitHub мог сам подставить его в заголовок, маркер не засчитывается. Переименуйте ветку."
-              exit 1
+              fail "Имя ветки заканчивается на hotfix - GitHub мог сам подставить его в заголовок, маркер не засчитывается. Переименуйте ветку."
             fi
-          fi
-          if [ "$IS_HOTFIX" -gt 0 ]; then
             case ",${ALLOWED// /}," in
               *",$SENDER,"*)
                 echo "force_by=$SENDER" >> "$GITHUB_OUTPUT"
                 echo "force_reason=$REASON" >> "$GITHUB_OUTPUT"
+                echo "result=pass" >> "$GITHUB_OUTPUT"
                 echo "::warning::Мимо dev по hotfix. Разрешил: $SENDER. Причина: $REASON"
                 { echo "### ⚠️ Мимо dev по hotfix"; echo "Разрешил: **$SENDER**, причина: $REASON"; } >> "$GITHUB_STEP_SUMMARY"
                 # В боевом воркфлоу здесь отправка в Telegram
                 exit 0
                 ;;
               *)
-                echo "::error::hotfix может засчитать только: $ALLOWED. Последнее действие в PR сделал $SENDER - пусть разрешённый человек отредактирует заголовок PR."
-                exit 1
+                fail "hotfix может засчитать только: $ALLOWED. Последнее действие в PR сделал $SENDER - пусть разрешённый человек отредактирует заголовок PR."
                 ;;
             esac
           fi
-          echo "::error::Эти коммиты не проходили dev. Сначала влейте ветку в dev. Срочно в прод: разрешённый человек ($ALLOWED) ставит слово hotfix в конец заголовка PR."
           { echo "### ❌ Коммиты не проходили dev"; echo; echo '```'; echo "$NOT_IN_DEV"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          exit 1
-
-  prod-pr-contents:
-    name: prod-pr-contents
-    needs: prod-from-dev
-    # Комментарий нужен и когда проверка dev красная
-    if: ${{ always() }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          ref: ${{ github.event.pull_request.head.sha }}
+          fail "Эти коммиты не проходили dev. Сначала влейте ветку в dev. Срочно в прод: разрешённый человек ($ALLOWED) ставит слово hotfix в конец заголовка PR."
 
       - name: Build report
         env:
           BASE_REF: ${{ github.base_ref }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           HEAD_REF: ${{ github.head_ref }}
-          DEV_RESULT: ${{ needs.prod-from-dev.result }}
-          NOT_IN_DEV: ${{ needs.prod-from-dev.outputs.not_in_dev }}
-          FORCE_BY: ${{ needs.prod-from-dev.outputs.force_by }}
-          FORCE_REASON: ${{ needs.prod-from-dev.outputs.force_reason }}
+          RESULT: ${{ steps.check.outputs.result }}
+          NOT_IN_DEV: ${{ steps.check.outputs.not_in_dev }}
+          FORCE_BY: ${{ steps.check.outputs.force_by }}
+          FORCE_REASON: ${{ steps.check.outputs.force_reason }}
         run: |
           {
             if [ -n "$FORCE_BY" ]; then
@@ -124,7 +109,7 @@ jobs:
               echo "> **Мимо dev по hotfix.** Разрешил: **$FORCE_BY**. Причина: $FORCE_REASON"
               echo "> Коммитов не с dev: $NOT_IN_DEV."
               echo
-            elif [ "$DEV_RESULT" = "failure" ]; then
+            elif [ "$RESULT" != "pass" ]; then
               echo "> [!CAUTION]"
               echo "> **Не проходило dev - влить нельзя.** Сначала влейте ветку в dev."
               echo "> Срочно в прод: разрешённый человек ставит слово \`hotfix\` в конец заголовка PR."
@@ -135,7 +120,15 @@ jobs:
           cat report.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Comment PR
+        # Один комментарий на PR: при новых коммитах он обновляется, а не плодится
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: gh pr comment "$PR_NUMBER" --edit-last --create-if-none --body-file report.md
+
+      - name: Verdict
+        # Красим проверку в конце, когда комментарий уже в PR
+        if: steps.check.outputs.result != 'pass'
+        run: |
+          echo "Проверка не пройдена - причина выше, в шаге «Every commit must already be in dev»."
+          exit 1

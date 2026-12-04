@@ -41,7 +41,7 @@ jobs:
             *) echo "::error::$ACTOR не может выкатывать прод кнопкой. Разрешено: $ALLOWED (переменная PROD_DEPLOYERS)"; exit 1 ;;
           esac
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
           # Для merged PR - итоговый merge-коммит main, для кнопки - main
