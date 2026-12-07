@@ -3,21 +3,50 @@
 # Можно запустить и локально: bash scripts/ci/prod-pr-contents.sh origin/main HEAD
 #
 # Печатает в stdout markdown:
+#  - задача PR по имени ветки - ссылкой на Jira (номера в имени нет - hotfix);
 #  - задачи (ключи IHAMKOR-XXXX) из сообщений всех коммитов PR;
 #  - другие ветки, коммиты которых входят в PR (ветку Б создали от ветки А -
 #    при мёрдже Б в прод уедет и А).
+# Jira: переменные репозитория JIRA_URL (адрес Jira, например
+# https://<DOMAIN>.atlassian.net; пусто - ключ без ссылки) и JIRA_PROJECT
+# (ключ проекта, по умолчанию IHAMKOR).
 set -euo pipefail
 export LC_ALL=C.UTF-8 # обрезка описаний по символам, а не по байтам
 
 BASE="${1:?base ref, например origin/main}"
 HEAD="${2:?head ref, например HEAD}"
 HEAD_BRANCH="${3:-}"
+JIRA_URL="${JIRA_URL:-}"
+JIRA_PROJECT="${JIRA_PROJECT:-IHAMKOR}"
 
 commits=$(git rev-list "$HEAD" "^$BASE")
 total=$(printf '%s\n' "$commits" | grep -c . || true)
 
+# Номер задачи из имени ветки: сначала полный ключ (IHAMKOR-123-fix-pay),
+# иначе первое число до 6 цифр (123-fix-pay, task_123). Длинные числа
+# (даты вроде deploy_20261204) номером задачи не считаем.
+branch_task() {
+  local n
+  n=$(printf '%s' "$1" | grep -oiE "$JIRA_PROJECT-[0-9]+" | head -1 | grep -oE '[0-9]+$' || true)
+  if [ -z "$n" ]; then
+    n=$(printf '%s' "$1" | grep -oE '[0-9]+' | awk 'length($0) <= 6' | head -1 || true)
+  fi
+  if [ -n "$n" ]; then echo "$JIRA_PROJECT-$((10#$n))"; fi
+}
+
 echo "## Что уедет в прод"
 echo
+if [ -n "$HEAD_BRANCH" ]; then
+  key=$(branch_task "$HEAD_BRANCH")
+  if [ -z "$key" ]; then
+    echo "**Задача:** hotfix - в имени ветки \`$HEAD_BRANCH\` нет номера задачи"
+  elif [ -n "$JIRA_URL" ]; then
+    echo "**Задача:** [$key](${JIRA_URL%/}/browse/$key)"
+  else
+    echo "**Задача:** $key"
+  fi
+  echo
+fi
 echo "Коммитов в PR: **$total**."
 echo
 

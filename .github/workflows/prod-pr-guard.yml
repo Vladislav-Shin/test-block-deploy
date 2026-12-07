@@ -92,6 +92,10 @@ jobs:
           RESULT: ${{ steps.check.outputs.result }}
           SQUASH: ${{ steps.check.outputs.squash }}
           SQUASH_COUNT: ${{ steps.check.outputs.squash_count }}
+          # Ссылка на задачу в отчёте: адрес Jira и ключ проекта - переменные
+          # репозитория (Settings -> Secrets and variables -> Actions -> Variables)
+          JIRA_URL: ${{ vars.JIRA_URL }}
+          JIRA_PROJECT: ${{ vars.JIRA_PROJECT }}
         run: |
           {
             if [ -n "$SQUASH" ]; then
