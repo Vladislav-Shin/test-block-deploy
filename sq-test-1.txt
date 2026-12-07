@@ -1,1 +1,2 @@
 sq-test-1 a
+sq-test-1.a
