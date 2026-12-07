@@ -1,0 +1,69 @@
+name: Dev patch index
+
+# Индекс отпечатков изменений dev - для проверки prod-from-dev (prod-pr-guard.yml).
+# Ветку в dev могли влить squash-ом (через PR или локально): коммиты ветки в dev
+# тогда под другими хешами, и проверка по хешам их не находит. Поэтому при
+# каждом push в dev считаем отпечатки (git patch-id) НОВЫХ коммитов dev и
+# дописываем в файл patch-ids.txt служебной ветки dev-patch-index.
+# Проверка PR в прод не перебирает историю dev, а ищет одну строку в этом файле.
+#
+# Отпечаток - по изменённым строкам без соседних (-U0): чужие правки рядом
+# в dev не мешают. Номера строк и пробелы patch-id не учитывает.
+# Строка файла: "<отпечаток> <коммит dev>".
+
+on:
+  push:
+    branches: [dev]
+
+concurrency:
+  group: dev-patch-index
+  cancel-in-progress: false
+
+permissions:
+  contents: write # пушить служебную ветку dev-patch-index
+
+jobs:
+  index:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          filter: blob:none # содержимое докачается только для новых коммитов
+          ref: dev
+
+      - name: Update index
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          INDEX=$(mktemp); NEW=$(mktemp); KNOWN=$(mktemp)
+          if git rev-parse -q --verify origin/dev-patch-index >/dev/null; then
+            git show origin/dev-patch-index:patch-ids.txt > "$INDEX"
+            PARENT=$(git rev-parse origin/dev-patch-index)
+          else
+            : > "$INDEX"; PARENT=""
+          fi
+          cut -d' ' -f2 "$INDEX" | sort -u > "$KNOWN"
+
+          # Коммиты dev, которых нет в main и ещё нет в индексе. Не "что пришло
+          # в этом push", а "чего не хватает" - так индекс сам догоняет пропуски
+          # (упавший запуск, force-push в dev).
+          MISSING=$(git rev-list --no-merges origin/dev ^origin/main | sort | comm -23 - "$KNOWN")
+          if [ -z "$MISSING" ]; then
+            echo "Новых коммитов в dev нет - индекс актуален."
+            exit 0
+          fi
+          printf '%s\n' "$MISSING" | git log --no-walk --stdin -p -U0 | git patch-id --stable > "$NEW"
+          echo "Добавляем отпечатков: $(grep -c . "$NEW" || true)"
+          cat "$NEW" >> "$INDEX"
+
+          # Коммит в служебную ветку без переключения веток: через временный индекс git
+          export GIT_INDEX_FILE=$(mktemp -u)
+          BLOB=$(git hash-object -w "$INDEX")
+          git update-index --add --cacheinfo "100644,$BLOB,patch-ids.txt"
+          TREE=$(git write-tree)
+          export GIT_AUTHOR_NAME="github-actions[bot]" GIT_COMMITTER_NAME="github-actions[bot]"
+          export GIT_AUTHOR_EMAIL="41898282+github-actions[bot]@users.noreply.github.com"
+          export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+          COMMIT=$(git commit-tree "$TREE" ${PARENT:+-p "$PARENT"} -m "dev $(git rev-parse --short origin/dev): +$(grep -c . "$NEW") отпечатков")
+          git push origin "$COMMIT:refs/heads/dev-patch-index"

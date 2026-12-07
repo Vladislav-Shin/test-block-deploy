@@ -48,7 +48,7 @@ printf '%s\n' "$commits" | sort > "$tmp"
 while read -r ref; do
   name="${ref#origin/}"
   case "$name" in
-    main | dev | HEAD | origin | deploy_*) continue ;;
+    main | dev | HEAD | origin | deploy_* | dev-patch-index) continue ;;
   esac
   [ -n "$HEAD_BRANCH" ] && [ "$name" = "$HEAD_BRANCH" ] && continue
   theirs=$(git rev-list "$ref" "^$BASE" | sort)

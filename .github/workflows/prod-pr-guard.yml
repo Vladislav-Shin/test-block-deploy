@@ -2,6 +2,9 @@ name: Prod PR guard
 
 # Проверка PR в main (= прод), одна задача prod-from-dev:
 #  1. Каждый коммит PR уже есть в dev (сначала проверка на деве).
+#     Сначала по хешам. Не нашлось - ищем отпечаток изменений ветки в индексе
+#     dev-patch-index (dev-patch-index.yml): так находится squash в dev, через
+#     PR или локально. Нашлось - проверка зелёная, в PR пометка «влили squash-ом».
 #     Нет - проверка красная. Кнопка Merge на бесплатном тарифе всё равно
 #     открыта: влить можно на свой риск - прод обновится сразу, а в PR (и в
 #     Telegram в боевом варианте) уйдёт уведомление, кто влил (deploy-prod.yml).
@@ -45,7 +48,38 @@ jobs:
             echo "result=pass" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          echo "Не проходили dev:"; echo "$NOT_IN_DEV"
+          echo "По хешам не найдены в dev:"; echo "$NOT_IN_DEV"
+
+          # Squash: ветку влили в dev одним новым коммитом (через PR или локально).
+          # Ищем отпечаток всех изменений ветки (git patch-id, без соседних строк)
+          # в готовом индексе dev-patch-index (dev-patch-index.yml). Коммиты dev,
+          # которых в индексе ещё нет (индекс не успел обновиться), досчитываем тут.
+          export LC_ALL=C
+          BRANCH_PID=$(git diff -U0 "$(git merge-base origin/main "$HEAD_SHA")" "$HEAD_SHA" | git patch-id --stable | cut -d' ' -f1)
+          SQUASH=""
+          if [ -n "$BRANCH_PID" ]; then
+            INDEX=$(mktemp)
+            git show origin/dev-patch-index:patch-ids.txt > "$INDEX" 2>/dev/null || : > "$INDEX"
+            MISSING=$(git rev-list --no-merges origin/dev ^origin/main | sort | comm -23 - <(cut -d' ' -f2 "$INDEX" | sort -u))
+            if [ -n "$MISSING" ]; then
+              echo "Нет в индексе, досчитываем: $(printf '%s\n' "$MISSING" | grep -c .)"
+              printf '%s\n' "$MISSING" | git log --no-walk --stdin -p -U0 | git patch-id --stable >> "$INDEX"
+            fi
+            # Совпадение засчитываем, только если тот коммит и сейчас в dev
+            for C in $(grep "^$BRANCH_PID " "$INDEX" | cut -d' ' -f2); do
+              if git merge-base --is-ancestor "$C" origin/dev 2>/dev/null; then SQUASH="$C"; break; fi
+            done
+          fi
+          if [ -n "$SQUASH" ]; then
+            SQUASH_LINE=$(git log -1 --format='%h «%s»' "$SQUASH")
+            echo "Те же изменения есть в dev одним коммитом (squash): $SQUASH_LINE"
+            echo "result=pass" >> "$GITHUB_OUTPUT"
+            echo "squash=$SQUASH_LINE" >> "$GITHUB_OUTPUT"
+            echo "squash_count=$(printf '%s\n' "$NOT_IN_DEV" | grep -c .)" >> "$GITHUB_OUTPUT"
+            { echo "### ✅ Найдено в dev через squash"; echo "Коммит dev: $SQUASH_LINE"; } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
           { echo "### ❌ Коммиты не проходили dev"; echo; echo '```'; echo "$NOT_IN_DEV"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           echo "::error::Эти изменения не проверялись на dev. Влить можно, но на свой риск: прод обновится сразу, и уйдёт уведомление, кто влил. Лучше сначала влить ветку в dev."
           echo "result=fail" >> "$GITHUB_OUTPUT"
@@ -56,9 +90,19 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           HEAD_REF: ${{ github.head_ref }}
           RESULT: ${{ steps.check.outputs.result }}
+          SQUASH: ${{ steps.check.outputs.squash }}
+          SQUASH_COUNT: ${{ steps.check.outputs.squash_count }}
         run: |
           {
-            if [ "$RESULT" != "pass" ]; then
+            if [ -n "$SQUASH" ]; then
+              echo "> [!NOTE]"
+              echo "> **Проверено на dev - ветку влили туда squash-ом.**"
+              echo ">"
+              echo "> Коммитов ветки ($SQUASH_COUNT) в dev под теми же хешами нет, но все их изменения"
+              echo "> есть в dev одним коммитом: $SQUASH."
+              echo "> Сверено по содержимому (отпечаток изменений), а не по хешам."
+              echo
+            elif [ "$RESULT" != "pass" ]; then
               echo "> [!WARNING]"
               echo "> **Эти изменения не проверялись на dev.**"
               echo ">"
