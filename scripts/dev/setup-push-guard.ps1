@@ -2,7 +2,9 @@
 # Запускать в СВОЁМ терминале (не через агента), из папки репозитория:
 #   powershell -ExecutionPolicy Bypass -File scripts/dev/setup-push-guard.ps1
 # Подробности: docs/push-guard.md
-$ErrorActionPreference = 'Stop'
+# Не 'Stop': в PowerShell 5.1 любой вывод ssh-keygen/ssh-keyscan в stderr
+# обрывал бы скрипт. Ошибки проверяются явно (throw).
+$ErrorActionPreference = 'Continue'
 $sshDir  = Join-Path $HOME '.ssh'
 $keyPath = Join-Path $sshDir 'id_github'
 $config  = Join-Path $sshDir 'config'
@@ -22,8 +24,12 @@ if (-not (Test-Path $keyPath)) {
     Write-Host "1. Ключ уже есть: $keyPath"
 }
 # Пустой пароль - защиты нет: проверяем, что без пароля ключ не открывается
-ssh-keygen -y -P '' -f $keyPath *> $null
-if ($LASTEXITCODE -eq 0) { throw "У ключа $keyPath нет пароля. Задайте: ssh-keygen -p -f $keyPath" }
+# Командная строка собирается вручную: PowerShell 5.1 выбрасывает пустой аргумент ''
+$psi = New-Object System.Diagnostics.ProcessStartInfo 'ssh-keygen', "-y -P `"`" -f `"$keyPath`""
+$psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+$proc = [System.Diagnostics.Process]::Start($psi)
+[void]$proc.StandardOutput.ReadToEnd(); [void]$proc.StandardError.ReadToEnd(); $proc.WaitForExit()
+if ($proc.ExitCode -eq 0) { throw "У ключа $keyPath нет пароля. Задайте: ssh-keygen -p -f $keyPath" }
 
 # 2. Настройка SSH для github.com
 $configText = if (Test-Path $config) { Get-Content $config -Raw } else { '' }
