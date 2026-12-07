@@ -1,0 +1,27 @@
+{
+  "env": {
+    "GIT_CONFIG_COUNT": "1",
+    "GIT_CONFIG_KEY_0": "credential.helper",
+    "GIT_CONFIG_VALUE_0": "",
+    "GIT_TERMINAL_PROMPT": "0",
+    "GCM_INTERACTIVE": "never",
+    "GIT_SSH_COMMAND": "ssh -o BatchMode=yes"
+  },
+  "permissions": {
+    "deny": [
+      "Bash(git push:*)",
+      "Bash(git credential:*)",
+      "Bash(git credential-manager:*)",
+      "Bash(gh:*)",
+      "Bash(curl:*api.github.com*)",
+      "Bash(wget:*api.github.com*)",
+      "PowerShell(git push:*)",
+      "PowerShell(git credential:*)",
+      "PowerShell(git credential-manager:*)",
+      "PowerShell(gh:*)",
+      "PowerShell(Invoke-WebRequest:*api.github.com*)",
+      "PowerShell(Invoke-RestMethod:*api.github.com*)",
+      "PowerShell(cmdkey:*)"
+    ]
+  }
+}
