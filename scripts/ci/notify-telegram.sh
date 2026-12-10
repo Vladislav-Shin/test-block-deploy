@@ -7,7 +7,8 @@
 # Данные - из переменных окружения:
 #   BRANCH    - имя влитой ветки: из него ключ задачи (IHAMKOR-1814-fix).
 #               Полного ключа нет - строки «Задача» нет.
-#   COMMIT    - полный хеш выкаченного коммита
+#   COMMIT    - полный хеш выкаченного коммита (обязательно)
+#   PR_NUMBER - номер PR, если выкатка после мёрджа PR (кнопкой - пусто)
 #   ACTOR     - кто выкатил
 #   NODEV     - yes: изменений не было на dev
 #   REPO, RUN_URL, JIRA_URL, JIRA_PROJECT (по умолчанию IHAMKOR)
@@ -17,6 +18,7 @@ set -euo pipefail
 ENV_NAME="${1:?PROD или DEV}"
 STATUS="${2:?success или failure}"
 JIRA_PROJECT="${JIRA_PROJECT:-IHAMKOR}"
+COMMIT="${COMMIT:?COMMIT - хеш выкаченного коммита}"
 
 esc() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' <<<"$1"; }
 
@@ -39,9 +41,11 @@ if [ -n "$key" ]; then
   fi
 fi
 
-if [ -n "${COMMIT:-}" ]; then
-  msg+=$'\n'"Коммит: <a href=\"https://github.com/$REPO/commit/$COMMIT\">${COMMIT:0:7}</a>"
+# PR - если выкатка после мёрджа PR; коммит - всегда
+if [ -n "${PR_NUMBER:-}" ]; then
+  msg+=$'\n'"PR: <a href=\"https://github.com/$REPO/pull/$PR_NUMBER\">#$PR_NUMBER</a>"
 fi
+msg+=$'\n'"Коммит: <a href=\"https://github.com/$REPO/commit/$COMMIT\">${COMMIT:0:7}</a>"
 
 msg+=$'\n'"Кто: $(esc "${ACTOR:-?}")"
 

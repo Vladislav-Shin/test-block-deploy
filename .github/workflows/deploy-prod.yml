@@ -137,6 +137,7 @@ jobs:
           STATUS: ${{ job.status }}
           BRANCH: ${{ github.head_ref }}
           COMMIT: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           ACTOR: ${{ github.event.pull_request.merged_by.login || github.triggering_actor }}
           NODEV: ${{ steps.gate.outputs.nodev }}
           REPO: ${{ github.repository }}
