@@ -41,7 +41,7 @@ if [ -n "$HEAD_BRANCH" ]; then
   if [ -z "$key" ]; then
     echo "**Задача:** hotfix - в имени ветки \`$HEAD_BRANCH\` нет номера задачи"
   elif [ -n "$JIRA_URL" ]; then
-    echo "**Задача:** [$key](${JIRA_URL%/}/browse/$key)"
+    echo "**Задача:** [$key](${JIRA_URL%/}/jira/browse/$key)"
   else
     echo "**Задача:** $key"
   fi
