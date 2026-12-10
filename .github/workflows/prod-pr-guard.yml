@@ -50,33 +50,83 @@ jobs:
           fi
           echo "По хешам не найдены в dev:"; echo "$NOT_IN_DEV"
 
-          # Squash: ветку влили в dev одним новым коммитом (через PR или локально).
-          # Ищем отпечаток всех изменений ветки (git patch-id, без соседних строк)
-          # в готовом индексе dev-patch-index (dev-patch-index.yml). Коммиты dev,
-          # которых в индексе ещё нет (индекс не успел обновиться), досчитываем тут.
+          # Squash: ветку влили в dev одним новым коммитом, и хешей ветки в dev нет.
+          # Сверяем по содержимому - отпечатку изменений (git patch-id, без соседних
+          # строк). Ветку делим на куски подряд идущих коммитов, и каждый кусок
+          # должен найтись:
+          #  - в dev под тем же хешем (обычный merge),
+          #  - в dev одним коммитом с тем же отпечатком (squash), по индексу
+          #    dev-patch-index (dev-patch-index.yml),
+          #  - или уже в main с тем же отпечатком: ветку Б создали от ветки А,
+          #    и А уже уехала в прод squash-ом.
+          # Так ветка Б от А проходит, даже если А и Б влиты в dev раздельно squash-ем.
           export LC_ALL=C
-          BRANCH_PID=$(git diff -U0 "$(git merge-base origin/main "$HEAD_SHA")" "$HEAD_SHA" | git patch-id --stable | cut -d' ' -f1)
-          SQUASH=""
-          if [ -n "$BRANCH_PID" ]; then
-            INDEX=$(mktemp)
-            git show origin/dev-patch-index:patch-ids.txt > "$INDEX" 2>/dev/null || : > "$INDEX"
-            MISSING=$(git rev-list --no-merges origin/dev ^origin/main | sort | comm -23 - <(cut -d' ' -f2 "$INDEX" | sort -u))
-            if [ -n "$MISSING" ]; then
-              echo "Нет в индексе, досчитываем: $(printf '%s\n' "$MISSING" | grep -c .)"
-              printf '%s\n' "$MISSING" | git log --no-walk --stdin -p -U0 | git patch-id --stable >> "$INDEX"
-            fi
-            # Совпадение засчитываем, только если тот коммит и сейчас в dev
-            for C in $(grep "^$BRANCH_PID " "$INDEX" | cut -d' ' -f2); do
-              if git merge-base --is-ancestor "$C" origin/dev 2>/dev/null; then SQUASH="$C"; break; fi
-            done
+          BASE=$(git merge-base origin/main "$HEAD_SHA")
+
+          INDEX=$(mktemp)
+          git show origin/dev-patch-index:patch-ids.txt > "$INDEX" 2>/dev/null || : > "$INDEX"
+          # Коммиты dev, которых в индексе ещё нет (не успел обновиться) - досчитываем
+          MISSING=$(git rev-list --no-merges origin/dev ^origin/main | sort | comm -23 - <(cut -d' ' -f2 "$INDEX" | sort -u))
+          if [ -n "$MISSING" ]; then
+            echo "Нет в индексе, досчитываем: $(printf '%s\n' "$MISSING" | grep -c .)"
+            printf '%s\n' "$MISSING" | git log --no-walk --stdin -p -U0 | git patch-id --stable >> "$INDEX"
           fi
-          if [ -n "$SQUASH" ]; then
-            SQUASH_LINE=$(git log -1 --format='%h «%s»' "$SQUASH")
-            echo "Те же изменения есть в dev одним коммитом (squash): $SQUASH_LINE"
+          # Отпечатки коммитов main, появившихся после того, как ветка ответвилась
+          MAINIDX=$(mktemp)
+          MAINNEW=$(git rev-list --no-merges origin/main "^$BASE")
+          if [ -n "$MAINNEW" ]; then
+            printf '%s\n' "$MAINNEW" | git log --no-walk --stdin -p -U0 | git patch-id --stable > "$MAINIDX"
+          fi
+
+          # Коммиты ветки по порядку (по первому родителю), от старых к новым
+          mapfile -t CS < <(git rev-list --reverse --first-parent "$HEAD_SHA" "^$BASE")
+          N=${#CS[@]}
+          declare -A INDEV=()
+          for C in "${CS[@]}"; do
+            if git merge-base --is-ancestor "$C" origin/dev; then INDEV[$C]=1; fi
+          done
+
+          # Кусок CS[i..j-1] найден? Печатает, где: "hash" | "dev <коммит>" | "main <коммит>"
+          piece() {
+            local i=$1 j=$2 pid c
+            if [ $((j - i)) -eq 1 ] && [ -n "${INDEV[${CS[$i]}]:-}" ]; then echo hash; return 0; fi
+            pid=$(git diff -U0 "${CS[$i]}^" "${CS[$((j - 1))]}" | git patch-id --stable | cut -d' ' -f1)
+            [ -n "$pid" ] || { echo hash; return 0; } # кусок без изменений
+            for c in $(grep "^$pid " "$INDEX" | cut -d' ' -f2); do
+              # Засчитываем, только если тот коммит и сейчас в dev
+              if git merge-base --is-ancestor "$c" origin/dev 2>/dev/null; then echo "dev $c"; return 0; fi
+            done
+            c=$(grep -m1 "^$pid " "$MAINIDX" | cut -d' ' -f2 || true)
+            if [ -n "$c" ]; then echo "main $c"; return 0; fi
+            return 1
+          }
+
+          # Делим ветку на куски: OK[j] - первые j коммитов разложились на найденные
+          # куски. Коммитов в ветке обычно немного; больше 40 - только ветка целиком.
+          OK=([0]=1); FROM=(); WHERE=()
+          for ((j = 1; j <= N; j++)); do
+            for ((i = j - 1; i >= 0; i--)); do
+              if [ "$N" -gt 40 ] && ! { [ "$i" -eq 0 ] && [ "$j" -eq "$N" ]; }; then continue; fi
+              [ -n "${OK[$i]:-}" ] || continue
+              if W=$(piece "$i" "$j"); then OK[$j]=1; FROM[$j]=$i; WHERE[$j]=$W; break; fi
+            done
+          done
+
+          if [ "$N" -gt 0 ] && [ -n "${OK[$N]:-}" ]; then
+            DEV_LIST=""; MAIN_LIST=""
+            for ((j = N; j > 0; j = FROM[j])); do
+              case "${WHERE[$j]}" in
+                dev\ *) DEV_LIST="$(git log -1 --format='%h «%s»' "${WHERE[$j]#dev }")${DEV_LIST:+, $DEV_LIST}" ;;
+                main\ *) MAIN_LIST="$(git log -1 --format='%h «%s»' "${WHERE[$j]#main }")${MAIN_LIST:+, $MAIN_LIST}" ;;
+              esac
+            done
+            SQUASH_LINE="${DEV_LIST:-}"
+            [ -n "$MAIN_LIST" ] && SQUASH_LINE="${SQUASH_LINE:+$SQUASH_LINE; }уже в проде: $MAIN_LIST"
+            echo "Все изменения ветки есть в dev (squash): $SQUASH_LINE"
             echo "result=pass" >> "$GITHUB_OUTPUT"
             echo "squash=$SQUASH_LINE" >> "$GITHUB_OUTPUT"
             echo "squash_count=$(printf '%s\n' "$NOT_IN_DEV" | grep -c .)" >> "$GITHUB_OUTPUT"
-            { echo "### ✅ Найдено в dev через squash"; echo "Коммит dev: $SQUASH_LINE"; } >> "$GITHUB_STEP_SUMMARY"
+            { echo "### ✅ Найдено в dev через squash"; echo "$SQUASH_LINE"; } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
 
@@ -103,7 +153,7 @@ jobs:
               echo "> **Проверено на dev - ветку влили туда squash-ом.**"
               echo ">"
               echo "> Коммитов ветки ($SQUASH_COUNT) в dev под теми же хешами нет, но все их изменения"
-              echo "> есть в dev одним коммитом: $SQUASH."
+              echo "> есть в dev: $SQUASH."
               echo "> Сверено по содержимому (отпечаток изменений), а не по хешам."
               echo
             elif [ "$RESULT" != "pass" ]; then
