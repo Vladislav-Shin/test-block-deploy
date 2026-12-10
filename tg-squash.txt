@@ -1,0 +1,1 @@
+тест: squash в dev
