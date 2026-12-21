@@ -29,8 +29,15 @@ permissions:
 
 jobs:
   deploy:
-    # Только смерженный PR (просто закрытый - пропускаем) или кнопка
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
+    # Только смерженный PR (просто закрытый - пропускаем) или кнопка.
+    # merged_by пуст, когда GitHub сам пометил PR влитым, потому что его
+    # коммиты уже попали в main другим PR (например, влили dev целиком, а PR
+    # веток в main ещё открыты). Отдельная выкатка и сообщение в Telegram по
+    # такому PR не нужны: прод выкатывает тот PR, который влил человек.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.merged == true &&
+       github.event.pull_request.merged_by != null)
     runs-on: ubuntu-latest
     steps:
       # Первым шагом: скрипт уведомления нужен, даже если упадёт следующий шаг
