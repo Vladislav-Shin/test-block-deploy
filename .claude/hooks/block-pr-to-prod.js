@@ -11,8 +11,13 @@
 // Не ловит: команду, спрятанную в файл скрипта (.sh/.ps1/.js) - это страховка,
 // не замок. Замок - у агента нет токена с правом записи в GitHub.
 //
-// Код выхода 2 = вызов отклонён, текст из stderr видит Claude.
-// Любая ошибка самого хука = тоже 2 (лучше лишний отказ, чем пропуск).
+// Два исхода:
+//  - спросить человека (ASK): Claude Code показывает окно «Allow Claude to run
+//    this command?» (в приложении и в терминале), решает человек: Allow once или
+//    Deny. Так сделано для git push, PR в main/master, gh pr merge, gh workflow run.
+//  - заблокировать (код 2): то, что не нужно никому (gh alias set, слишком
+//    глубокая вложенность) и любая ошибка самого хука (лучше лишний отказ,
+//    чем пропуск).
 
 const PROD = new Set(['main', 'master']);
 const LITERAL = /^[A-Za-z0-9._\/-]+$/;
@@ -40,11 +45,19 @@ function checkSimple(t) {
   for (let i = 0; i < t.length; i++) {
     // git [глобальные флаги] push
     if (isBin(t[i], 'git') && t.slice(i + 1).includes('push')) {
-      return 'git push агенту запрещён (пушит человек).';
+      return 'ASK:git push: пушит человек. Разрешить этот push?';
     }
     // gh alias set/import: алиас потом спрячет "pr create"
     if (t[i] === 'alias' && /^(set|import)$/.test(t[i + 1] || '') && t.slice(0, i).some((x) => isBin(x, 'gh'))) {
       return 'gh alias set/import агенту запрещён.';
+    }
+    // gh workflow run|enable|disable: запуск и переключение GitHub Actions (в т.ч. выкатка)
+    if (t[i] === 'workflow' && /^(run|enable|disable)$/.test(t[i + 1] || '') && t.slice(0, i).some((x) => isBin(x, 'gh'))) {
+      return `ASK:gh workflow ${t[i + 1]}: запуск или переключение GitHub Actions. Разрешить?`;
+    }
+    // gh pr merge: слияние PR (в main это выкатка в прод)
+    if (t[i] === 'pr' && t[i + 1] === 'merge' && t.slice(0, i).some((x) => isBin(x, 'gh'))) {
+      return 'ASK:gh pr merge: слияние PR (в main это выкатка в прод). Разрешить?';
     }
     // ... pr create|new|edit ... - как бы ни был вызван gh
     if (t[i] !== 'pr' || !/^(create|new|edit)$/.test(t[i + 1] || '')) continue;
@@ -57,12 +70,12 @@ function checkSimple(t) {
       else if (/^-B./.test(x)) bases.push(x.slice(2).replace(/^=/, ''));
     }
     for (const b of bases) {
-      if (!LITERAL.test(b)) return `значение --base не проверить (${b || 'пусто'}). Укажите ветку словом, например --base dev.`;
-      if (PROD.has(normBranch(b))) return `PR в ${b} (gh pr ${action}).`;
+      if (!LITERAL.test(b)) return `ASK:значение --base не проверить (${b || 'пусто'}). Разрешить?`;
+      if (PROD.has(normBranch(b))) return `ASK:PR в ${b} (gh pr ${action}): PR в прод открывает человек. Разрешить?`;
     }
     const help = t.includes('--help') || t.includes('-h');
     if (action !== 'edit' && bases.length === 0 && !help) {
-      return 'gh pr create без --base идёт в ветку по умолчанию (main). Укажите --base явно, например --base dev.';
+      return 'ASK:gh pr create без --base: ветка берётся по умолчанию. Разрешить?';
     }
   }
   return null;
@@ -95,7 +108,7 @@ function checkCommand(cmd, depth = 0) {
 
   // Команду собирают строкой и отдают в shell: printf "gh pr create ..." | sh
   if (/\|\s*(sh|bash|zsh|pwsh|powershell|iex|Invoke-Expression)\b/i.test(flat) && /\bpr\s+(create|new|edit)\b/i.test(flat)) {
-    return 'команда gh pr собирается строкой и отдаётся в shell - не проверить.';
+    return 'ASK:команда gh pr собирается строкой и отдаётся в shell - не проверить. Разрешить?';
   }
   // PowerShell: аргументы списком - gh @a, Start-Process gh -ArgumentList "pr","create",...
   if (/@\(|Start-Process|-ArgumentList/i.test(s)) {
@@ -110,17 +123,20 @@ function checkCommand(cmd, depth = 0) {
   if (!apiCtx) return null;
   const mutating = /\s-X\s*(POST|PATCH|PUT)|--method[=\s]+(POST|PATCH|PUT)|\s-[fFd]\s|\s-[fFd]\S|--(field|raw-field|data\S*|input|post-data|post-file)\b|-Method\s+(Post|Patch|Put)|-Body\b|\bmutation\b|method\s*:\s*(POST|PATCH)|\.(post|patch)\(/i;
   if (!mutating.test(flat)) return null; // GET - только чтение
+  if (/\/actions\/workflows\/[^\s]*\/(dispatches|enable|disable)|\/dispatches\b/i.test(flat)) {
+    return 'ASK:запуск или переключение GitHub Actions через API. Разрешить?';
+  }
   if (/pulls|graphql|pullrequest/i.test(flat)) {
-    if (/\bbase(RefName)?\b\W{0,4}(refs\/heads\/)?(main|master)\b/i.test(flat)) return 'PR в main/master через API.';
+    if (/\bbase(RefName)?\b\W{0,4}(refs\/heads\/)?(main|master)\b/i.test(flat)) return 'ASK:PR в main/master через API. Разрешить?';
     if (/--input\b|=@|\s-d\s*@|--data\S*[=\s]+@|--post-file|-InFile\b|-Body\s+\$|query=@/i.test(flat)) {
-      return 'запрос к PR через API с телом из файла/переменной - не проверить.';
+      return 'ASK:запрос к PR через API с телом из файла/переменной - не проверить. Разрешить?';
     }
     if (/(create|update)PullRequest/i.test(flat) && !/baseRefName\W{0,4}[A-Za-z0-9._\/-]+/i.test(flat)) {
-      return 'GraphQL PR без явного baseRefName.';
+      return 'ASK:GraphQL PR без явного baseRefName. Разрешить?';
     }
   } else if (ghApi && /\$/.test(flat)) {
     // gh api с изменением и переменной: путь к pulls мог быть спрятан
-    return 'gh api с изменением и переменной в команде - не проверить. Пишите адрес словами.';
+    return 'ASK:gh api с изменением и переменной в команде - не проверить. Разрешить?';
   }
   return null;
 }
@@ -140,8 +156,8 @@ function checkMcp(tool, ti) {
   // Инструмент про PR - по имени или по аргументам (общий call_api с путём /pulls)
   if (!/pull|copilot/i.test(tool) && !/pulls|pullrequest/i.test(JSON.stringify(ti))) return null;
   const bases = findBase(ti);
-  for (const b of bases) if (PROD.has(normBranch(b))) return `PR в ${b} через ${tool}.`;
-  if (/create/i.test(tool) && bases.length === 0) return `${tool} без явной base-ветки (по умолчанию main).`;
+  for (const b of bases) if (PROD.has(normBranch(b))) return `ASK:PR в ${b} через ${tool}. Разрешить?`;
+  if (/create/i.test(tool) && bases.length === 0) return `ASK:${tool} без явной base-ветки. Разрешить?`;
   return null;
 }
 
@@ -151,6 +167,23 @@ function block(reason) {
     'PR в main/master создаёт только человек. PR в dev и другие ветки - можно.\n'
   );
   process.exit(2);
+}
+
+// Спросить человека: Claude Code покажет окно с командой и причиной
+function ask(reason) {
+  const out = JSON.stringify({
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'ask',
+      permissionDecisionReason: reason,
+    },
+  });
+  process.stdout.write(out, () => process.exit(0));
+}
+
+function decide(reason) {
+  if (reason.startsWith('ASK:')) return ask(reason.slice(4));
+  block(reason);
 }
 
 let raw = '';
@@ -163,7 +196,7 @@ process.stdin.on('end', () => {
     let reason = null;
     if (tool === 'Bash' || tool === 'PowerShell') reason = checkCommand(String(ti.command ?? ''));
     else if (tool.startsWith('mcp__')) reason = checkMcp(tool, ti);
-    if (reason) block(reason);
+    if (reason) return decide(reason);
     process.exit(0);
   } catch (e) {
     block(`ошибка хука защиты (${e.message}) - команда не выполнена на всякий случай.`);

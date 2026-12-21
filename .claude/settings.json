@@ -1,12 +1,22 @@
 {
   "permissions": {
     "deny": [
+      "Edit(./.claude/**)",
+      "Write(./.claude/**)"
+    ],
+    "ask": [
       "Bash(git push)",
       "Bash(git push:*)",
       "PowerShell(git push)",
       "PowerShell(git push:*)",
-      "Edit(./.claude/**)",
-      "Write(./.claude/**)"
+      "Bash(gh pr create:*)",
+      "Bash(gh pr merge:*)",
+      "PowerShell(gh pr create:*)",
+      "PowerShell(gh pr merge:*)",
+      "Bash(gh workflow run:*)",
+      "PowerShell(gh workflow run:*)",
+      "Edit(./.github/workflows/**)",
+      "Write(./.github/workflows/**)"
     ]
   },
   "hooks": {
