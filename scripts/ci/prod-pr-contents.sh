@@ -80,6 +80,9 @@ while read -r ref; do
     main | dev | HEAD | origin | deploy_* | dev-patch-index) continue ;;
   esac
   [ -n "$HEAD_BRANCH" ] && [ "$name" = "$HEAD_BRANCH" ] && continue
+  # Ветка выросла из головы этого PR (Б создана от А, а PR - это А): общие
+  # коммиты - это сам PR, в прод уйдёт только он, коммиты Б не поедут.
+  git merge-base --is-ancestor "$HEAD" "$ref" 2>/dev/null && continue
   theirs=$(git rev-list "$ref" "^$BASE" | sort)
   [ -z "$theirs" ] && continue
   common=$(comm -12 "$tmp" <(printf '%s\n' "$theirs") | grep -c . || true)
