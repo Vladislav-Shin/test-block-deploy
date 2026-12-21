@@ -124,7 +124,7 @@ merge в dev; squash в dev; мимо dev; squash и потом новый ко�
    логику «на свой риск» в `deploy-prod.yml`.
 6. Прогнать три контрольных PR: через dev; мимо dev; squash в dev. Проверить чат и
    лог шага «Telegram».
-7. Убрать тестовые артефакты (список ниже).
+7. Тестовые ветки и файлы уже убраны (раздел «Уборка»).
 
 ## Защита от ИИ-агента (`.claude/`)
 
@@ -137,11 +137,9 @@ merge в dev; squash в dev; мимо dev; squash и потом новый ко�
   `git checkout -- .claude`. Проверить: `git push` из сессии агента снова блокируется.
 - Для PR в `main` хук блокирует **создание**; слияние агент не делает.
 
-## Тестовый мусор для удаления
+## Уборка
 
-- Ветки: `nodev-*`, `no-prod-*`, `no-dev-test-*`, `deploy_*`, `deploy-*`, `task-*`,
-  `good-*`, `sq-test-*`, `IHAMKOR-18xx-*`, `hotfix-no-dev`, `feature-test`,
-  `release_*`, `auto-deploy`.
-- Файлы в корне: `good-*.txt`, `nodev-*.txt`, `hotfix.txt`, `task-*.txt`, `x.txt`, `y.txt`.
-- `.idea/` добавить в `.gitignore`.
-- Ветка `push-guard` (push только с паролем ключа) - на будущее, в `main` не вливать.
+Тестовые файлы в корне и `.idea/` убраны из репозитория, `.idea/` в `.gitignore`.
+Тестовые ветки на GitHub удаляются вручную (это `git push --delete`, агенту запрещено).
+**Не удалять:** `main`, `dev`, `dev-patch-index` (индекс squash), тег `prod-deployed`.
+Ветка `push-guard` (push только с паролем ключа) - на будущее, в `main` не вливать.
