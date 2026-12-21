@@ -21,11 +21,31 @@ permissions:
   contents: read
   pull-requests: write
 
+# Новый коммит или переоткрытие PR отменяют ещё идущую проверку этого PR:
+# нет очереди из устаревших запусков, результат всегда по последнему коммиту.
+concurrency:
+  group: prod-pr-guard-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   prod-from-dev:
     name: prod-from-dev
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
+      # Первым шагом, ещё до скачивания репозитория: как только запустилась
+      # машина, в PR виден комментарий «проверка идёт». Итоговый отчёт ниже
+      # заменит его (gh pr comment --edit-last). Не вышло - не страшно.
+      - name: Show that the check is running
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          gh pr comment "$PR_NUMBER" --repo "$REPO" --edit-last --create-if-none \
+            --body "⏳ **Идёт проверка \`prod-from-dev\`** на коммите \`${SHA:0:7}\`: ищем коммиты ветки в dev. Результат появится здесь через несколько секунд." || true
+
       - uses: actions/checkout@v5
         with:
           # Вся история и все ветки, но без содержимого старых файлов
