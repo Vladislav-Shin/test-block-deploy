@@ -2,7 +2,24 @@
   "permissions": {
     "deny": [
       "Bash(git push)",
-      "Bash(git push:*)"
+      "Bash(git push:*)",
+      "PowerShell(git push)",
+      "PowerShell(git push:*)",
+      "Edit(./.claude/**)",
+      "Write(./.claude/**)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|PowerShell|mcp__.*([Gg]it[Hh]ub|[Cc]opilot).*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/block-pr-to-prod.js\"; c=$?; [ $c -eq 0 ] || { [ $c -eq 2 ] || echo 'Хук защиты не запустился (нет node или файла) - команда заблокирована.' >&2; exit 2; }"
+          }
+        ]
+      }
     ]
   }
 }
